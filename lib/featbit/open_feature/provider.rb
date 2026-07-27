@@ -16,7 +16,9 @@ module FeatBit
         @details_converter = DetailsConverter.new
         @metadata = ::OpenFeature::SDK::Provider::ProviderMetadata.new(name: NAME).freeze
         @listener_ids = []
+        @shutdown_mutex = Mutex.new
         @shutdown = false
+        @shutdown_result = nil
       end
 
       def init(_evaluation_context = nil)
@@ -30,11 +32,14 @@ module FeatBit
       end
 
       def shutdown
-        return true if @shutdown
+        @shutdown_mutex.synchronize do
+          return @shutdown_result unless @shutdown_result.nil?
 
-        @shutdown = true
-        detach_client_listeners
-        client.close
+          @shutdown = true
+          detached = detach_client_listeners
+          closed = client.close != false
+          @shutdown_result = detached && closed
+        end
       rescue StandardError
         false
       end
@@ -127,10 +132,14 @@ module FeatBit
       end
 
       def detach_client_listeners
+        success = true
         @listener_ids.each do |kind, id|
           kind == :status ? client.status_provider.remove_listener(id) : client.remove_flag_change_listener(id)
+        rescue StandardError
+          success = false
         end
         @listener_ids.clear
+        success
       end
 
       def status_changed(status, message)

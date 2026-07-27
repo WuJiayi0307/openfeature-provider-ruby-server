@@ -79,6 +79,20 @@ RSpec.describe FeatBit::OpenFeature::Provider do
     expect(events.pop[:flags_changed]).to eq(["flag"])
   end
 
+  it "maps FeatBit connection status to OpenFeature provider events" do
+    provider = offline_provider(provider_flag)
+    stale_events = Queue.new
+    ready_events = Queue.new
+    OpenFeature::SDK.add_handler(OpenFeature::SDK::ProviderEvent::PROVIDER_STALE, ->(details) { stale_events << details })
+    OpenFeature::SDK.add_handler(OpenFeature::SDK::ProviderEvent::PROVIDER_READY, ->(details) { ready_events << details })
+    OpenFeature::SDK.set_provider_and_wait(provider)
+
+    provider.client.status_provider.update(FeatBit::Status::INTERRUPTED, message: "connection lost")
+    expect(stale_events.pop[:message]).to eq("connection lost")
+    provider.client.status_provider.update(FeatBit::Status::READY)
+    expect(ready_events.pop).to be_a(Hash)
+  end
+
   it "never raises from resolution and shutdown boundaries" do
     broken_client = Object.new
     def broken_client.initialized? = true
@@ -89,5 +103,22 @@ RSpec.describe FeatBit::OpenFeature::Provider do
     expect(result.value).to be(false)
     expect(result.error_code).to eq(OpenFeature::SDK::Provider::ErrorCode::GENERAL)
     expect { provider.shutdown }.not_to raise_error
+  end
+
+  it "makes shutdown thread-safe and idempotent" do
+    status = FeatBit::StatusProvider.new(FeatBit::Status::READY)
+    options = FeatBit::Options.new(offline: true)
+    client = instance_double(FeatBit::Client, initialized?: true, status_provider: status, options: options)
+    allow(client).to receive(:add_flag_change_listener).and_return(1)
+    allow(client).to receive(:remove_flag_change_listener).and_return(true)
+    allow(client).to receive(:close).and_return(true)
+    provider = described_class.new(client: client)
+    provider.init
+
+    results = 10.times.map { Thread.new { provider.shutdown } }.map(&:value)
+
+    expect(results).to all(be(true))
+    expect(client).to have_received(:close).once
+    expect(client).to have_received(:remove_flag_change_listener).once
   end
 end
